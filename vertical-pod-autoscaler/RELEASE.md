@@ -23,7 +23,9 @@ These are instructions for releasing VPA. We aim to release a new VPA minor vers
 We release patch versions as needed. The weekly
 [vulnerability scan](https://github.com/kubernetes/autoscaler/actions/workflows/vpa-trivy.yaml)
 reports the vulnerabilities in the latest patch release of each supported minor version, and which
-of them a new patch release cut from the release branch would fix.
+of them a new patch release cut from the release branch would fix. It keeps the report in the
+[Vertical Pod Autoscaler vulnerability report](https://github.com/kubernetes/autoscaler/issues?q=is%3Aissue+in%3Atitle+%22Vertical+Pod+Autoscaler+vulnerability+report%22+author%3Aapp%2Fgithub-actions)
+issue up to date.
 
 ## Release Schedule
 
