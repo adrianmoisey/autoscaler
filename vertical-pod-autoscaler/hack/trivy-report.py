@@ -154,7 +154,7 @@ def report_branch(directory):
     def in_release(vuln):
         cells = installed(vuln)
         if called is not None:
-            cells.insert(0, {True: "yes", False: "no"}.get(called.get(vuln["VulnerabilityID"]), ""))
+            cells.insert(0, {True: "✅", False: "❌"}.get(called.get(vuln["VulnerabilityID"]), ""))
         if build:
             cells.insert(0, "❌" if (vuln["VulnerabilityID"], vuln["PkgName"]) in branch else "✅")
         return cells
@@ -163,12 +163,14 @@ def report_branch(directory):
     release_headers, notes = list(headers), []
     if called is not None:
         release_headers.insert(0, "Called by VPA")
-        notes.insert(0, "\"Called by VPA\" says whether VPA's code can reach the vulnerable code, according to"
-                        " [govulncheck](https://go.dev/doc/security/vuln/). A \"-\" means that govulncheck has no"
+        notes.insert(0, "\"Called by VPA\" is ✅ if VPA's code can reach the vulnerable code, according to"
+                        " [govulncheck](https://go.dev/doc/security/vuln/), and \"-\" if govulncheck has no"
                         " verdict, as for vulnerabilities in OS packages.")
     if build:
         release_headers.insert(0, "Fixed in next patch")
-        notes.insert(0, f"A ✅ means that the latest build of `{name}` no longer has the vulnerability,"
+        # Both columns use ✅, so the notes name the column when there are two of them.
+        notes.insert(0, ("\"Fixed in next patch\" is ✅ if" if called is not None else "A ✅ means that")
+                        + f" the latest build of `{name}` no longer has the vulnerability,"
                         " so the next patch release would fix it.")
 
     version = name.removeprefix("vpa-release-")
