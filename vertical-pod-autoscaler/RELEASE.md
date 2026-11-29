@@ -20,7 +20,10 @@
 <!-- /toc -->
 
 These are instructions for releasing VPA. We aim to release a new VPA minor version after each minor Kubernetes release.
-We release patch versions as needed.
+We release patch versions as needed. The weekly
+[vulnerability scan](https://github.com/kubernetes/autoscaler/actions/workflows/vpa-trivy.yaml)
+reports the vulnerabilities in the latest patch release of each supported minor version, and which
+of them a new patch release cut from the release branch would fix.
 
 ## Release Schedule
 
@@ -315,6 +318,8 @@ sure nothing we care about will break if we do.
     ```sh
     sed -i "s/vpa-release-1.${oldest-minor}/vpa-release-1.${next-minor}/g" ../.github/renovate.json
     ```
+
+    The vulnerability scan workflow scans the release branches listed in this file.
 
 2. [ ] For minor releases only: in the **default branch**, change the versionCore constant in
     [common/version.go](https://github.com/kubernetes/autoscaler/blob/master/vertical-pod-autoscaler/common/version.go)
