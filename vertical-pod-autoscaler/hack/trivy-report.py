@@ -19,20 +19,24 @@
 Usage: trivy-report.py RESULTS_DIR
 
 RESULTS_DIR is searched recursively for metadata.json files. Each one describes
-a VPA minor version and sits next to the Trivy JSON reports for it:
+a scanned branch, master or a release branch, and sits next to the Trivy JSON
+reports for it:
 
-  metadata.json               {"minor", "release", "branch", "build"}
-  release/<component>.json    scan of the latest released image
-  branch/<component>.json     scan of the latest image built from the release branch
+  metadata.json               {"branch", "release", "build"}
+  release/<component>.json    scan of the latest release from the branch
+  branch/<component>.json     scan of the latest image built from the branch
 
-"build" is the tag of that image. It is empty, and there are no branch scans,
-if no build of the release branch is available.
+"release" is the version of the latest release, which is empty for master.
+"build" is the tag of the latest image built from the branch, which is empty if
+there is no recent build. The respective scans are absent if they are empty.
 
 The report lists the vulnerabilities in each release and whether the release
-branch fixes them, i.e. whether a new patch release would fix them. The
-components are released together, so a vulnerability in one of them is reported
-as a vulnerability in VPA. The report is produced by
-.github/workflows/vpa-trivy.yaml.
+branch fixes them, i.e. whether a new patch release would fix them, as well as
+the vulnerabilities on master. The components are released together, so a
+vulnerability in one of them is reported as a vulnerability in VPA. The details
+of each branch are in a collapsed section, which starts with a line that is
+exactly "<details>" and ends with one that is exactly "</details>". The report
+is produced by .github/workflows/vpa-trivy.yaml.
 """
 
 import json
@@ -99,65 +103,84 @@ def count(vulns):
     return f"{len(found)} ({breakdown})"
 
 
-def report_version(directory):
-    """Returns (summary table row, report section lines) for one VPA minor version."""
+def vulnerabilities(vulns):
+    return f"{len(vulns)} vulnerabilit{'y' if len(vulns) == 1 else 'ies'}"
+
+
+def report_branch(directory):
+    """Returns (branch, summary table row, report section lines) for one scanned branch."""
     with open(directory / "metadata.json", encoding="utf-8") as f:
         meta = json.load(f)
     name, tag, build = meta["branch"], meta["release"], meta["build"]
-    release = load_scans(directory / "release")
+    release = load_scans(directory / "release") if tag else {}
+    branch = load_scans(directory / "branch") if build else {}
+    fixed = [vuln for key, vuln in release.items() if key not in branch]
+    added = [vuln for key, vuln in branch.items() if key not in release]
 
     def installed(vuln):
         return [vuln["PkgName"], code(vuln.get("InstalledVersion")), code(vuln.get("FixedVersion")),
                 vuln.get("Title", "")]
 
-    installed_headers = ["Package", "Installed", "Fixed version", "Title"]
-    if not build:
-        lines = [
-            f"## VPA {meta['minor']}",
-            "",
-            f"Latest release: `{tag}`. There is no recent build of `{name}` to compare it with.",
-            "",
-            f"### Vulnerabilities in {tag}",
-            "",
-            *table(installed_headers, release.values(), installed),
-        ]
-        return [meta["minor"], tag, count(release.values()), "-", "-", "-"], lines
-
-    branch = load_scans(directory / "branch")
-    fixed = [vuln for key, vuln in release.items() if key not in branch]
-    remaining = [vuln for key, vuln in branch.items() if key in release]
-    added = [vuln for key, vuln in branch.items() if key not in release]
-
     def fixed_and_installed(vuln):
         return ["❌" if (vuln["VulnerabilityID"], vuln["PkgName"]) in branch else "✅", *installed(vuln)]
 
+    headers = ["Package", "Installed", "Fixed version", "Title"]
+    version = name.removeprefix("vpa-release-")
+    if tag and build:
+        outline = f"{vulnerabilities(release)} in {tag}, {len(fixed)} fixed in the next patch"
+        if added:
+            outline += f", {len(added)} new on {name}"
+    elif tag:
+        outline = f"{vulnerabilities(release)} in {tag}"
+    elif build:
+        outline = f"{vulnerabilities(branch)} in the latest build"
+    else:
+        outline = "no recent build"
     lines = [
-        f"## VPA {meta['minor']}",
+        "<details>",
+        f"<summary><b>VPA {version}</b>: {outline}</summary>",
         "",
-        f"Latest release: `{tag}`. Latest build of `{name}`: `{build}`.",
+        (f"Latest release: `{tag}`. " if tag else "")
+        + (f"Latest build of `{name}`: `{build}`." if build else f"There is no recent build of `{name}`."),
         "",
-        f"### Vulnerabilities in {tag}",
-        "",
-        f"A ✅ means that the latest build of `{name}` no longer has the vulnerability,"
-        " so the next patch release would fix it.",
-        "",
-        *table(["Fixed in next patch", *installed_headers], release.values(), fixed_and_installed),
-        f"### Remaining on {name}",
-        "",
-        f"Vulnerabilities in {tag} that are still present on `{name}`.",
-        "",
-        *table(installed_headers, remaining, installed),
     ]
-    if added:
+    if tag and build:
         lines += [
-            f"### New on {name}",
+            f"### Vulnerabilities in {tag}",
             "",
-            f"Vulnerabilities on `{name}` that are not in {tag}.",
+            f"A ✅ means that the latest build of `{name}` no longer has the vulnerability,"
+            " so the next patch release would fix it.",
             "",
-            *table(installed_headers, added, installed),
+            *table(["Fixed in next patch", *headers], release.values(), fixed_and_installed),
         ]
-    summary = [meta["minor"], tag, count(release.values()), count(fixed), count(remaining), count(added)]
-    return summary, lines
+        if added:
+            lines += [
+                f"### New on {name}",
+                "",
+                f"Vulnerabilities on `{name}` that are not in {tag}.",
+                "",
+                *table(headers, added, installed),
+            ]
+    elif tag:
+        lines += [f"### Vulnerabilities in {tag}", "", *table(headers, release.values(), installed)]
+    elif build:
+        lines += [f"### Vulnerabilities on {name}", "", *table(headers, branch.values(), installed)]
+    lines += ["</details>", ""]
+
+    summary = [
+        version,
+        tag or "-",
+        count(release.values()) if tag else "-",
+        count(fixed) if tag and build else "-",
+        count(branch.values()) if build else "-",
+    ]
+    return name, summary, lines
+
+
+def newest_first(report):
+    """Sorts master before the release branches, and those by descending version."""
+    version = report[0].removeprefix("vpa-release-")
+    return [] if version == "master" else [-int(part) for part in version.split(".")]
 
 
 def main():
@@ -167,18 +190,17 @@ def main():
     if not directories:
         sys.exit(f"No scan results found in {sys.argv[1]}")
 
-    reports = sorted((report_version(d) for d in directories),
-                     key=lambda r: [int(part) for part in r[0][0].split(".")], reverse=True)
-    headers = ["VPA", "Latest release", "Vulnerabilities in release", "Fixed on release branch",
-               "Remaining on release branch", "New on release branch"]
+    reports = sorted((report_branch(d) for d in directories), key=newest_first)
+    headers = ["VPA", "Latest release", "Vulnerabilities in release", "Fixed in next patch",
+               "Vulnerabilities in latest build"]
     print("# VPA vulnerability report")
     print()
     print("| " + " | ".join(headers) + " |")
     print("| " + " | ".join("---" for _ in headers) + " |")
-    for summary, _ in reports:
+    for _, summary, _ in reports:
         print("| " + " | ".join(summary) + " |")
     print()
-    for _, lines in reports:
+    for _, _, lines in reports:
         print("\n".join(lines))
 
 

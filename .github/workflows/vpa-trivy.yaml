@@ -8,8 +8,8 @@ on:
     inputs:
       versions:
         description: >-
-          Space-separated VPA minor versions to scan, e.g. "1.8 1.7".
-          Defaults to the release branches listed in .github/renovate.json.
+          Space-separated list of what to scan: "master" and VPA minor versions, e.g. "master 1.8".
+          Defaults to master and the release branches listed in .github/renovate.json.
         required: false
         type: string
 
@@ -54,35 +54,40 @@ jobs:
           if [[ -z "${VERSIONS}" ]]; then
             # Renovate keeps the supported release branches up to date, see
             # "Post release steps" in vertical-pod-autoscaler/RELEASE.md.
-            VERSIONS=$(jq -r '.baseBranchPatterns[] | select(startswith("vpa-release-")) | ltrimstr("vpa-release-")' .github/renovate.json)
+            VERSIONS="master $(jq -r '.baseBranchPatterns[] | select(startswith("vpa-release-")) | ltrimstr("vpa-release-")' .github/renovate.json)"
           fi
 
           matrix='[]'
-          for minor in ${VERSIONS}; do
-            if [[ ! "${minor}" =~ ^[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Invalid VPA minor version '${minor}'"
+          for version in ${VERSIONS}; do
+            if [[ "${version}" == master ]]; then
+              # Nothing is released from master, so only its latest build is scanned.
+              matrix=$(jq -c '. + [{branch: "master", release: ""}]' <<< "${matrix}")
+              continue
+            fi
+            if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Invalid VPA minor version '${version}'"
               exit 1
             fi
-            release=$(git ls-remote --tags --refs "${REPOSITORY_URL}" "refs/tags/vertical-pod-autoscaler-${minor}.*" \
+            release=$(git ls-remote --tags --refs "${REPOSITORY_URL}" "refs/tags/vertical-pod-autoscaler-${version}.*" \
               | sed -n -E 's|.*refs/tags/vertical-pod-autoscaler-([0-9]+\.[0-9]+\.[0-9]+)$|\1|p' \
               | sort -V | tail -n 1)
             if [[ -z "${release}" ]]; then
-              echo "::warning::No release found for VPA ${minor}, skipping"
+              echo "::warning::No release found for VPA ${version}, skipping"
               continue
             fi
-            echo "VPA ${minor}: latest release is ${release}"
-            matrix=$(jq -c --arg minor "${minor}" --arg release "${release}" \
-              '. + [{minor: $minor, release: $release, branch: "vpa-release-\($minor)"}]' <<< "${matrix}")
+            echo "VPA ${version}: latest release is ${release}"
+            matrix=$(jq -c --arg branch "vpa-release-${version}" --arg release "${release}" \
+              '. + [{branch: $branch, release: $release}]' <<< "${matrix}")
           done
 
           if [[ "${matrix}" == '[]' ]]; then
-            echo "::error::No VPA releases found"
+            echo "::error::Nothing to scan"
             exit 1
           fi
           echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
 
   scan:
-    name: Scan VPA ${{ matrix.minor }}
+    name: Scan ${{ matrix.branch }}
     needs: versions
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -91,7 +96,6 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.versions.outputs.matrix) }}
     env:
-      MINOR: ${{ matrix.minor }}
       RELEASE: ${{ matrix.release }}
       BRANCH: ${{ matrix.branch }}
     steps:
@@ -104,7 +108,8 @@ jobs:
       - name: Download the vulnerability database
         run: trivy image --download-db-only
 
-      - name: Scan the ${{ matrix.release }} images
+      - name: Scan the latest release
+        if: matrix.release != ''
         run: |
           mkdir -p trivy-results/release
           for component in ${COMPONENTS}; do
@@ -124,19 +129,25 @@ jobs:
 
           # Builds are tagged v<date>-<git describe>. On a release branch that is
           # v<date>-vertical-pod-autoscalerv<latest release>-<commits since that release>-g<commit>,
-          # so the latest build is the one with the most commits since the highest release.
+          # so its latest build is the one with the most commits since the highest release.
+          # Builds of master are named after whichever tag is closest, so all other builds are
+          # taken to be of master and the latest one is the one that was uploaded last.
           # Only tags that every component has are considered, to skip builds that failed halfway.
-          tag=$(jq -r -s --arg minor "${MINOR}" '
-            map(.tags) | reduce .[1:][] as $tags (.[0]; . - (. - $tags))
-            | map(. as $tag
-                | capture("^v(?<date>[0-9]{8})-vertical-pod-autoscaler-?v?(?<minor>[0-9]+\\.[0-9]+)\\.(?<patch>[0-9]+)-(?<commits>[0-9]+)-g[0-9a-f]+$")
-                | select(.minor == $minor)
-                | [(.patch | tonumber), (.commits | tonumber), .date, $tag])
-            | sort | last | .[3] // empty' tags-*.json)
+          tag=$(jq -r -s --arg branch "${BRANCH}" '
+            (map(.tags) | reduce .[1:][] as $tags (.[0]; . - (. - $tags))) as $complete
+            | [.[0].manifest[] | (.timeUploadedMs | tonumber) as $uploaded | .tag[]
+                | select(IN($complete[]) and test("^v[0-9]{8}-.+-[0-9]+-g[0-9a-f]+$"))
+                | . as $tag
+                | (capture("^v[0-9]{8}-vertical-pod-autoscaler-?v?(?<minor>[0-9]+\\.[0-9]+)\\.(?<patch>[0-9]+)-(?<commits>[0-9]+)-g[0-9a-f]+$")
+                    | {branch: "vpa-release-\(.minor)", order: [(.patch | tonumber), (.commits | tonumber)]})
+                  // {branch: "master", order: []}
+                | select(.branch == $branch)
+                | [.order, $uploaded, $tag]]
+            | sort | last | .[2] // empty' tags-*.json)
 
           if [[ -z "${tag}" ]]; then
             # The staging registry only keeps builds for about a month.
-            echo "::warning::No build of ${BRANCH} found in ${STAGING_REGISTRY}, only reporting on ${RELEASE}"
+            echo "::warning::No build of ${BRANCH} found in ${STAGING_REGISTRY}"
           else
             echo "Latest build of ${BRANCH}: ${tag}"
           fi
@@ -159,20 +170,21 @@ jobs:
         env:
           BUILD: ${{ steps.build.outputs.tag }}
         run: |
-          jq -n --arg minor "${MINOR}" --arg release "${RELEASE}" --arg branch "${BRANCH}" \
-            --arg build "${BUILD}" '$ARGS.named' > trivy-results/metadata.json
+          mkdir -p trivy-results
+          jq -n --arg branch "${BRANCH}" --arg release "${RELEASE}" --arg build "${BUILD}" \
+            '$ARGS.named' > trivy-results/metadata.json
 
       - name: Upload scan results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: trivy-results-${{ matrix.minor }}
+          name: trivy-results-${{ matrix.branch }}
           path: trivy-results/
           if-no-files-found: error
 
   report:
     name: Report
     needs: [versions, scan]
-    # Report on the versions that were scanned even if scanning another one failed.
+    # Report on the branches that were scanned even if scanning another one failed.
     if: ${{ !cancelled() && needs.versions.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
@@ -210,7 +222,7 @@ jobs:
           if-no-files-found: error
 
       - name: Update the tracking issue
-        # A scan of hand-picked versions must not replace the report on the supported ones.
+        # A scan of hand-picked versions must not replace the report on master and the supported ones.
         if: inputs.versions == ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -230,11 +242,15 @@ jobs:
             echo
             if [[ "${SCAN_RESULT}" != 'success' ]]; then
               echo '> [!WARNING]'
-              echo "> Not all supported versions could be scanned, see the [workflow run](${RUN_URL})."
+              echo "> Not everything could be scanned, see the [workflow run](${RUN_URL})."
               echo
             fi
-            # GitHub limits issue bodies to 65536 characters.
-            awk '{ size += length($0) + 1 } size > 60000 { exit 1 } { print }' vpa-vulnerability-report.md \
+            # GitHub limits issue bodies to 65536 characters. If the report is cut inside a
+            # collapsed section, that section is closed to keep what follows out of it.
+            awk '{ size += length($0) + 1 }
+              size > 60000 { if (open) print "\n</details>"; exit 1 }
+              $0 == "<details>" { open = 1 } $0 == "</details>" { open = 0 }
+              { print }' vpa-vulnerability-report.md \
               || printf '\n_The report is too long for an issue, the full report is attached to the [workflow run](%s)._\n' "${RUN_URL}"
           } > issue.md
 
