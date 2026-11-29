@@ -195,10 +195,16 @@ def main():
                "Vulnerabilities in latest build"]
     print("# VPA vulnerability report")
     print()
+    print("## Overview")
+    print()
     print("| " + " | ".join(headers) + " |")
     print("| " + " | ".join("---" for _ in headers) + " |")
     for _, summary, _ in reports:
         print("| " + " | ".join(summary) + " |")
+    print()
+    print("## Details")
+    print()
+    print("Expand a version to see its vulnerabilities.")
     print()
     for _, _, lines in reports:
         print("\n".join(lines))
