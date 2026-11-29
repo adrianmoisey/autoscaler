@@ -174,7 +174,55 @@ jobs:
           jq -n --arg branch "${BRANCH}" --arg release "${RELEASE}" --arg build "${BUILD}" \
             '$ARGS.named' > trivy-results/metadata.json
 
+      # The steps below find out which of the vulnerabilities in the release are in code that
+      # VPA calls. They come last so that the scans are still reported if they fail.
+      - name: Checkout the latest release
+        if: matrix.release != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/vertical-pod-autoscaler-${{ matrix.release }}
+          path: source
+          sparse-checkout: vertical-pod-autoscaler
+          # Not needed: this job only reads the repo and never pushes.
+          persist-credentials: false
+
+      - name: Find the Go version of the latest release
+        id: go
+        if: matrix.release != ''
+        working-directory: source/vertical-pod-autoscaler
+        run: |
+          # Which vulnerabilities the standard library has depends on the Go version of the images.
+          version=$(sed -n -E 's/^FROM .*golang:([0-9]+(\.[0-9]+)+).*/\1/p' pkg/*/Dockerfile | sort -u)
+          if [[ ! "${version}" =~ ^[0-9.]+$ ]]; then
+            echo "::error::Expected the Dockerfiles to use one Go version, found '${version//$'\n'/ }'"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Go
+        if: matrix.release != ''
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache-dependency-path: source/vertical-pod-autoscaler/go.sum
+
+      - name: Find the vulnerabilities that the latest release calls
+        if: matrix.release != ''
+        working-directory: source/vertical-pod-autoscaler
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          packages=()
+          for component in ${COMPONENTS}; do
+            packages+=("./pkg/${component}")
+          done
+          # Written in two steps so that the report never reads the output of a failed run.
+          GOOS=linux GOARCH=amd64 "$(go env GOPATH)/bin/govulncheck" -format json "${packages[@]}" \
+            > "${RUNNER_TEMP}/govulncheck.json"
+          mv "${RUNNER_TEMP}/govulncheck.json" "${GITHUB_WORKSPACE}/trivy-results/govulncheck.json"
+
       - name: Upload scan results
+        # Also if only the steps after the scans failed.
+        if: ${{ !cancelled() && hashFiles('trivy-results/metadata.json') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trivy-results-${{ matrix.branch }}

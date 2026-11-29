@@ -25,6 +25,8 @@ reports for it:
   metadata.json               {"branch", "release", "build"}
   release/<component>.json    scan of the latest release from the branch
   branch/<component>.json     scan of the latest image built from the branch
+  govulncheck.json            optional "govulncheck -format json" output for the
+                              source of the latest release
 
 "release" is the version of the latest release, which is empty for master.
 "build" is the tag of the latest image built from the branch, which is empty if
@@ -33,7 +35,9 @@ there is no recent build. The respective scans are absent if they are empty.
 The report lists the vulnerabilities in each release and whether the release
 branch fixes them, i.e. whether a new patch release would fix them, as well as
 the vulnerabilities on master. The components are released together, so a
-vulnerability in one of them is reported as a vulnerability in VPA. The details
+vulnerability in one of them is reported as a vulnerability in VPA. With
+govulncheck's output, the report also says whether VPA calls the vulnerable
+code of each vulnerability in a release. The details
 of each branch are in a collapsed section, which starts with a line that is
 exactly "<details>" and ends with one that is exactly "</details>". The report
 is produced by .github/workflows/vpa-trivy.yaml.
@@ -59,6 +63,31 @@ def load_scans(directory):
             for vuln in result.get("Vulnerabilities") or []:
                 vulns[(vuln["VulnerabilityID"], vuln["PkgName"])] = vuln
     return vulns
+
+
+def load_called(path):
+    """Returns {vulnerability ID: whether VPA calls the vulnerable code} for govulncheck's JSON output.
+
+    The output is a stream of JSON objects. Each vulnerability that affects VPA is
+    returned under all its IDs, as Trivy may know it by its CVE or GHSA ID.
+    """
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    decoder, position, aliases, called = json.JSONDecoder(), 0, {}, {}
+    while position < len(text):
+        if text[position].isspace():
+            position += 1
+            continue
+        message, position = decoder.raw_decode(text, position)
+        if "osv" in message:
+            aliases[message["osv"]["id"]] = message["osv"].get("aliases") or []
+        elif "finding" in message:
+            # A finding whose trace names a function is a call of vulnerable code, the
+            # other findings only say that its package is imported or its module required.
+            finding = message["finding"]
+            for name in [finding["osv"], *aliases.get(finding["osv"], [])]:
+                called[name] = called.get(name, False) or "function" in finding["trace"][0]
+    return called
 
 
 def severity(vuln):
@@ -116,22 +145,41 @@ def report_branch(directory):
     branch = load_scans(directory / "branch") if build else {}
     fixed = [vuln for key, vuln in release.items() if key not in branch]
     added = [vuln for key, vuln in branch.items() if key not in release]
+    called = load_called(directory / "govulncheck.json") if (directory / "govulncheck.json").exists() else None
 
     def installed(vuln):
         return [vuln["PkgName"], code(vuln.get("InstalledVersion")), code(vuln.get("FixedVersion")),
                 vuln.get("Title", "")]
 
-    def fixed_and_installed(vuln):
-        return ["❌" if (vuln["VulnerabilityID"], vuln["PkgName"]) in branch else "✅", *installed(vuln)]
+    def in_release(vuln):
+        cells = installed(vuln)
+        if called is not None:
+            cells.insert(0, {True: "yes", False: "no"}.get(called.get(vuln["VulnerabilityID"]), ""))
+        if build:
+            cells.insert(0, "❌" if (vuln["VulnerabilityID"], vuln["PkgName"]) in branch else "✅")
+        return cells
 
     headers = ["Package", "Installed", "Fixed version", "Title"]
+    release_headers, notes = list(headers), []
+    if called is not None:
+        release_headers.insert(0, "Called by VPA")
+        notes.insert(0, "\"Called by VPA\" says whether VPA's code can reach the vulnerable code, according to"
+                        " [govulncheck](https://go.dev/doc/security/vuln/). A \"-\" means that govulncheck has no"
+                        " verdict, as for vulnerabilities in OS packages.")
+    if build:
+        release_headers.insert(0, "Fixed in next patch")
+        notes.insert(0, f"A ✅ means that the latest build of `{name}` no longer has the vulnerability,"
+                        " so the next patch release would fix it.")
+
     version = name.removeprefix("vpa-release-")
-    if tag and build:
-        outline = f"{vulnerabilities(release)} in {tag}, {len(fixed)} fixed in the next patch"
+    if tag:
+        outline = f"{vulnerabilities(release)} in {tag}"
+        if called is not None:
+            outline += f" ({sum(called.get(vuln['VulnerabilityID'], False) for vuln in release.values())} called by VPA)"
+        if build:
+            outline += f", {len(fixed)} fixed in the next patch"
         if added:
             outline += f", {len(added)} new on {name}"
-    elif tag:
-        outline = f"{vulnerabilities(release)} in {tag}"
     elif build:
         outline = f"{vulnerabilities(branch)} in the latest build"
     else:
@@ -144,15 +192,11 @@ def report_branch(directory):
         + (f"Latest build of `{name}`: `{build}`." if build else f"There is no recent build of `{name}`."),
         "",
     ]
-    if tag and build:
-        lines += [
-            f"### Vulnerabilities in {tag}",
-            "",
-            f"A ✅ means that the latest build of `{name}` no longer has the vulnerability,"
-            " so the next patch release would fix it.",
-            "",
-            *table(["Fixed in next patch", *headers], release.values(), fixed_and_installed),
-        ]
+    if tag:
+        lines += [f"### Vulnerabilities in {tag}", ""]
+        if notes and release:
+            lines += [" ".join(notes), ""]
+        lines += table(release_headers, release.values(), in_release)
         if added:
             lines += [
                 f"### New on {name}",
@@ -161,8 +205,6 @@ def report_branch(directory):
                 "",
                 *table(headers, added, installed),
             ]
-    elif tag:
-        lines += [f"### Vulnerabilities in {tag}", "", *table(headers, release.values(), installed)]
     elif build:
         lines += [f"### Vulnerabilities on {name}", "", *table(headers, branch.values(), installed)]
     lines += ["</details>", ""]
